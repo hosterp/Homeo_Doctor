@@ -1396,13 +1396,39 @@ class PatientRegistration(models.Model):
         }
 
     @api.model
+    def _get_last_reference_year_prefix(self):
+        """Return the latest year prefix found in existing patient references.
+
+        Used as a fallback when the ir.config_parameter has not been stored yet
+        (e.g. first deployment after a New Year rollover on an existing DB).
+        Malformed/legacy references are ignored.
+        """
+        self.env.cr.execute(
+            """
+            SELECT prefix FROM (
+                SELECT substring(reference_no, 1, 2) AS prefix
+                  FROM %s
+                 WHERE reference_no ~ '^[0-9]{2}/'
+                UNION ALL
+                SELECT substring(temp_reference_no, 1, 2) AS prefix
+                  FROM %s
+                 WHERE temp_reference_no ~ '^[0-9]{2}/'
+            ) refs
+            ORDER BY prefix DESC
+            LIMIT 1
+            """ % (self._table, self._table)
+        )
+        row = self.env.cr.fetchone()
+        return row[0] if row else None
+
+    @api.model
     def _get_ist_year_prefix(self, now=None):
         """Return the 2-digit year in India Standard Time and reset patient
         registration sequences once when the year rolls forward.
 
-        The last used prefix is stored in ir.config_parameter so the reset only
-        happens on a real forward year change, regardless of the server's
-        timezone or number of calls.
+        The last used prefix is stored in ir.config_parameter. If it is missing
+        (first deployment), existing patient references are inspected so a
+        deployment after New Year on an existing database still resets once.
         """
         india = pytz.timezone('Asia/Kolkata')
         if now is None:
@@ -1415,13 +1441,19 @@ class PatientRegistration(models.Model):
 
         param_key = 'homeo_doctor.patient_reg_year_prefix'
         config_param = self.env['ir.config_parameter'].sudo()
-        last_prefix = config_param.get_param(param_key)
+        stored_prefix = config_param.get_param(param_key)
+        last_prefix = stored_prefix or self._get_last_reference_year_prefix()
 
         if not last_prefix:
-            # First run after deployment: remember the current prefix without
-            # touching any existing sequence counters.
+            # Fresh database with no reference history: remember the current
+            # prefix without touching any existing sequence counters.
             config_param.set_param(param_key, year_prefix)
-        elif last_prefix != year_prefix:
+        elif last_prefix == year_prefix:
+            if not stored_prefix:
+                # First deployment on an existing DB already in this IST year:
+                # persist the inferred prefix without resetting anything.
+                config_param.set_param(param_key, year_prefix)
+        else:
             # Only a forward rollover (e.g. 26 -> 27) may reset the sequences.
             # This prevents accidental resets if the clock is set backwards.
             if (int(year_prefix) - int(last_prefix)) % 100 == 1:
