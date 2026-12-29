@@ -1,6 +1,7 @@
 import re
 from datetime import date, datetime
 import logging
+import pytz
 from gevent.util import print_run_info
 from collections import defaultdict
 from odoo.exceptions import UserError
@@ -9,6 +10,8 @@ import dateutil.utils
 from odoo import api, fields, models, tools, _
 import odoo.addons
 from odoo.exceptions import ValidationError
+
+_logger = logging.getLogger(__name__)
 
 # from odoo.odoo.exceptions import ValidationError
 import base64
@@ -1393,8 +1396,54 @@ class PatientRegistration(models.Model):
         }
 
     @api.model
+    def _get_ist_year_prefix(self, now=None):
+        """Return the 2-digit year in India Standard Time and reset patient
+        registration sequences once when the year rolls forward.
+
+        The last used prefix is stored in ir.config_parameter so the reset only
+        happens on a real forward year change, regardless of the server's
+        timezone or number of calls.
+        """
+        india = pytz.timezone('Asia/Kolkata')
+        if now is None:
+            current_dt = datetime.now(india)
+        elif now.tzinfo is None:
+            current_dt = pytz.UTC.localize(now).astimezone(india)
+        else:
+            current_dt = now.astimezone(india)
+        year_prefix = current_dt.strftime("%y")
+
+        param_key = 'homeo_doctor.patient_reg_year_prefix'
+        config_param = self.env['ir.config_parameter'].sudo()
+        last_prefix = config_param.get_param(param_key)
+
+        if not last_prefix:
+            # First run after deployment: remember the current prefix without
+            # touching any existing sequence counters.
+            config_param.set_param(param_key, year_prefix)
+        elif last_prefix != year_prefix:
+            # Only a forward rollover (e.g. 26 -> 27) may reset the sequences.
+            # This prevents accidental resets if the clock is set backwards.
+            if (int(year_prefix) - int(last_prefix)) % 100 == 1:
+                sequences = self.env['ir.sequence'].sudo().search([
+                    ('code', 'in', ['patient.reg.group', 'patient.reg.temp']),
+                ])
+                sequences.write({'number_next': 1})
+                config_param.set_param(param_key, year_prefix)
+                _logger.info(
+                    "Patient registration sequences reset for IST year %s (previous %s)",
+                    year_prefix, last_prefix,
+                )
+            else:
+                _logger.warning(
+                    "Ignoring non-forward patient registration year change %s -> %s; sequences untouched",
+                    last_prefix, year_prefix,
+                )
+        return year_prefix
+
+    @api.model
     def create(self, vals):
-        year_prefix = datetime.today().strftime("%y")  # Get last two digits of the year (e.g., "25" for 2025)
+        year_prefix = self._get_ist_year_prefix()
 
         def format_sequence(sequence):
             """Ensure sequence has at least 7 digits and prepend year prefix."""
